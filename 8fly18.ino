@@ -1,8 +1,8 @@
 // ============================================================
-// 8fly飞控 - 定位悬停功能半成品 (增加保护与校准状态)，预留飞行校准和定高定点状态
-// 功能：实现四轴无人机的姿态稳定控制、遥控响应、以及保护和校准功能
-// 硬件：Arduino + MPU6050 + 4个电机 + 遥控接收器 + MTF02光流模块 + UWB模块
-// 兼具切换飞行校准状态和定高定点状态，供后续开发使用
+// 8fly飞控 - 定位悬停功能 (保护/校准/飞行/定高定点状态)
+// 功能：四轴无人机姿态稳定控制、遥控响应、T265定位
+// 硬件：Arduino Mega2560 + MPU6050 + 4电机 + 遥控接收器 + T265(RPi)
+// 预留 Serial2 用于机械臂子模块通信
 // ============================================================
 
 // 上电默认：进入 PROTECT 保护状态，电机锁死。
@@ -16,19 +16,9 @@
 #include <EnableInterrupt.h>
 #include "pid.h"
 #include "AttitudeEstimator.h"
-#include "mtf02.h"
-#include "uwb.h"
-#include "CircularDelay.h"
 #include "T265Receiver.h"
+#include "arm_comm.h"
 
-    float World_AccX;
-	float World_AccY;
-
-    float LPF_real_pos_X = 0.0f;
-    float LPF_real_pos_Y = 0.0f;
-
-    float accel_bias_X = 0.0f;
-    float accel_bias_Y = 0.0f;
 // ============================================================
 // 1. 硬件引脚与宏定义
 // ============================================================
@@ -74,17 +64,8 @@ enum class FlightState {
 };
 
 // ============================================================
-// 【固定配置】定位数据源选择 (仅修改这里即可切换)
+// 定位数据源：T265 (通过RPi Serial1)
 // ============================================================
-enum class PositionSource {
-    UWB_IMU,           // UWB融合IMU (默认)
-    OPTICAL_FLOW,      // 纯光流数据
-    OPTICAL_FLOW_IMU   // 光流融合IMU数据
-    T265              // T265定位数据
-};
-
-//固定指定当前数据源：默认UWB，修改等号后面的值即可切换
-const PositionSource CURRENT_POS_SOURCE = PositionSource::T265;
 
 // ============================================================
 // 2. 全局变量
@@ -155,55 +136,7 @@ float targetRollRate = 0.0f, targetPitchRate = 0.0f, targetYawRate = 0.0f;
 int ESC_PWM[4] = {ESC_MIN_PWM, ESC_MIN_PWM, ESC_MIN_PWM, ESC_MIN_PWM};
 
 // ============================================================
-// 光流数据变量
-// ============================================================
-uint32_t g_distance;       // 高度 (mm)
-uint8_t g_strength;       // 信号强度
-int16_t  g_flow_vel_x;     // X轴速度
-int16_t  g_flow_vel_y;     // Y轴速度
-uint8_t  g_flow_quality;   // 光流置信度
-
-float MTF_measured_X_speed; // MTF测量的X轴速度 (单位: m/s)
-float MTF_measured_Y_speed; // MTF测量的Y轴速度 (单位: m/s)
-float MTF_measured_Height_speed; // MTF测量的高度速度 (单位: m/s)
-float MTF_Height; // MTF测量的高度 (单位: m)
-float MTF_PosX; // MTF测量的X轴位置 (单位: m)
-float MTF_PosY; // MTF测量的Y轴位置 (单位: m)
-
-float MTF_measured_X_speed_fuse_acc = 0.0f; // 融合加速度的X轴速度 (单位: m/s)
-float MTF_measured_Y_speed_fuse_acc = 0.0f; // 融合加速度的Y轴速度 (单位: m/s)
-float MTF_PosX_fuse_acc = 0.0f; // 融合加速度的X轴位置 (单位: m)
-float MTF_PosY_fuse_acc = 0.0f; // 融合加速度的Y轴位置 (单位: m)
-
-CircularDelayLine pitchDelay; // 俯仰角速度延时环实例
-CircularDelayLine rollDelay;  // 横滚角速度延时环实例
-
-
-// ============================================================
-// uwb数据变量
-// 数据结构体定义
-// ============================================================
-typedef struct {
-  uint8_t frame_header[3]; // 0x01 0x00 0x02
-  int32_t pos[3];          // x, y, z (内部解析用)
-} NLink_Frame0;
-
-NLink_Frame0 current_frame;
-float real_pos[3];         // 最终位置 (单位: 米)
-int Is_UWB_work = 0;       // 数据有效标志
-int Is_UWB_Used = 0;       // UWB数据是否被使用，0表示未使用，1表示已使用
-
-//X/Y轴结果结构体
-EKF_UWB_IMU_DATA ekf_X;
-EKF_UWB_IMU_DATA ekf_Y;
-
-//创建X/Y轴滤波实例
-EKFFilter ekfX(-0.33);
-EKFFilter ekfY(0.17);
-// ============================================================
-// t265
-// 数据结构体定义
-// ============================================================
+// t265 定位数据
 T265Receiver t265;
 float t265_X,t265_Y,t265_Z;
 float t265_qw,t265_qx,t265_qy,t265_qz;
@@ -213,8 +146,6 @@ float t265_roll,t265_pitch,t265_yaw;
 // 3. 函数前置声明
 // ============================================================
 void initTimer5_200Hz(); // Timer5 200Hz中断初始化
-int32_t readInt24LE(uint8_t* data); //uwb小端解析函数
-void processFrameData(); //uwb数据处理函数
 void initHardware();
 void initESC();
 void pwmReceiveRoll();
@@ -223,13 +154,7 @@ void pwmReceiveThrottle();
 void pwmReceiveYaw();
 void read_IMU_Rate(); // 读取角速度数据
 void read_IMU_Angle(); // 读取角度数据
-void readMTF02(); // 读取MTF02数据
-void readUWB(); // 读取UWB数据
 void readT265();
-void Cal_MTF02_Position(int MTF_dx_raw, int MTF_dy_raw, float MTF_height); // 根据MTF02数据计算位置和速度和高度
-void Cal_UWB_Position(); // 根据UWB数据计算位置
-void cal_Position_PID();
-void cal_Speed_PID();
 void cal_Height_PID();
 void read_remote_control();
 void calculateAnglePID();
@@ -250,6 +175,8 @@ void setup() {
     initHardware();
     initESC();
     SetupMPU6050();
+
+    arm_comm_init();   // 机械臂通信状态初始化
 
     pidController.cleanRollPIDData();
     pidController.cleanPitchPIDData();
@@ -346,20 +273,8 @@ void loop() {
         // 确保状态机内设置的targetRoll/targetPitch不会被遥控数据覆盖
         read_remote_control();
 
-        //读取光流数据
-        readMTF02();
-
-        //读取uwb数据
-        readUWB();
-        
-        //读取ty265数据
+        //读取T265定位数据
         readT265();
-
-        //uwb和imu融合
-        Cal_UWB_Position();
-
-        // 根据MTF02数据计算位置和速度和高度
-        Cal_MTF02_Position(g_flow_vel_x, g_flow_vel_y, g_distance);
 
         // ====================== 核心状态机逻辑 (50Hz驱动) ======================
         // 条件满足计数器+1，不满足归零，>=25则代表0.5秒到了       
@@ -593,36 +508,12 @@ void loop() {
                 }
 
                 if(state_counter == 0) {
-                    // 1. 根据指定数据源，锁存当前瞬时位置为目标位置
-                    MTF_PosX = ekf_X.pos; // 直接使用融合后的X轴位置
-                    MTF_PosY = ekf_Y.pos; // 直接使用融合后的Y轴位置
-                    MTF_PosX_fuse_acc = MTF_PosX; // 融合加速度的X轴位置初始值
-                    MTF_PosY_fuse_acc = MTF_PosY; // 融合加速度的Y轴位置初始值
-                    switch(CURRENT_POS_SOURCE) {
-                        case PositionSource::UWB_IMU:
-                            target_X_Position = ekf_X.pos;
-                            target_Y_Position = ekf_Y.pos;
-                            break;
-                        case PositionSource::OPTICAL_FLOW:
-                            target_X_Position = MTF_PosX;
-                            target_Y_Position = MTF_PosY;
-                            break;
-                        case PositionSource::OPTICAL_FLOW_IMU:
-                            target_X_Position = MTF_PosX;
-                            target_Y_Position = MTF_PosY;
-                            break;
-                        case PositionSource::T265:
-                            target_X_Position = T265_X;
-                            target_Y_Position = T265_Y;
-                            break;
-                        default:
-                            target_X_Position = T265_X;
-                            target_Y_Position = T265_Y;
-                            break;
-                    }                 
+                    // 1. 锁存T265当前瞬时位置为目标位置
+                    target_X_Position = t265_X;
+                    target_Y_Position = t265_Y;
 
                     // 2. 锁存当前瞬时高度为目标高度
-                    target_Height = T265_Z; // 直接使用T265测量的高度作为目标高度
+                    target_Height = t265_Z;
                     // 3. 锁存当前油门为定高基础油门
                     hold_base_throttle = receiver_input[2];
                     // 4. 清零PID积分项，避免手动飞行的历史积分干扰
@@ -641,14 +532,7 @@ void loop() {
                 }
 
                 // ========== 定高定点核心控制链路 ==========
-                // 1. 位置环计算：位置偏差 → 目标速度
-                // if (flag_25Hz) {
-                //     cal_Position_PID();
-                //     flag_25Hz = false;
-                // }
-                // // 2. 速度环计算：速度偏差 → 目标滚转/俯仰角度
-                // cal_Speed_PID();
-                // 3. 高度环计算：高度偏差 → 目标油门补偿
+                // 高度环计算：高度偏差 → 目标油门补偿
                 cal_Height_PID();
 
                 // ========== 覆盖目标角度，替换遥控输入 ==========
@@ -693,6 +577,47 @@ void loop() {
                 break;
             }
         }
+        // ---- 机械臂通信 ----
+        arm_process_response();   // 处理 Arm 响应
+
+        // ---- 机械臂决策逻辑 ----
+        static bool arm_home_done = false;
+        static bool arm_auto_done = false;
+
+        switch (state) {
+            case FlightState::PROTECT:
+                if (!arm_home_done && !arm_is_busy()) {
+                    arm_request_home();
+                    arm_home_done = true;
+                }
+                arm_auto_done = false;
+                break;
+
+            case FlightState::INIT:
+                if (!arm_home_done && !arm_is_busy()) {
+                    arm_request_home();
+                    arm_home_done = true;
+                }
+                arm_auto_done = false;
+                break;
+
+            case FlightState::FLY:
+            case FlightState::FLY_CALIBRATE:
+                arm_home_done = false;
+                arm_auto_done = false;
+                // 飞行中不操作机械臂 (安全)
+                break;
+
+            case FlightState::HOLD_POSITION:
+                arm_home_done = false;
+                // 定高定点稳定 3 秒后自动触发一次
+                if (!arm_auto_done && state_counter > 150 && !arm_is_busy()) {
+                    arm_request_auto();
+                    arm_auto_done = true;
+                }
+                break;
+        }
+
         //外环：角度环PID计算
         calculateAnglePID();
 
@@ -759,34 +684,11 @@ ISR(TIMER5_COMPA_vect) {
   }
 }
 
-// ============================================================
-// uwb小端解析函数 (int24 -> int32)
-// ============================================================
-int32_t readInt24LE(uint8_t* data) {
-  int32_t value = data[0] | (data[1] << 8) | (data[2] << 16);
-  if (value & 0x800000) value |= 0xFF000000; // 符号扩展
-  return value;
-}
-
-// ============================================================
-// 数据处理函数 (毫米 -> 米)
-// ============================================================
-void processFrameData() {
-    real_pos[0] = current_frame.pos[0] / 1000.0f;
-    real_pos[1] = current_frame.pos[1] / 1000.0f;
-    real_pos[1] = 3.2f - real_pos[1]; // 根据实际安装调整坐标系(uwb y轴反向)
-    real_pos[2] = current_frame.pos[2] / 1000.0f;
-    Is_UWB_work = 1;
-
-    LPF_real_pos_X = 0.85f * LPF_real_pos_X + 0.15f * real_pos[0];
-    LPF_real_pos_Y = 0.85f * LPF_real_pos_Y + 0.15f * real_pos[1];
-}
-
 void initHardware() {
 
-    Serial2.begin(115200); //用于光流模块通信
+    Serial2.begin(115200); // 机械臂子模块通信
 
-    Serial3.begin(921600); //用于UWB模块通信
+    // Serial3 空闲备用
     
     pinMode(PIN_ROLL, INPUT_PULLUP);
     pinMode(PIN_PITCH, INPUT_PULLUP);
@@ -828,62 +730,6 @@ void read_IMU_Angle() {
     GetDataMPU6050(roll, pitch, yaw, gx, gy, gz, Raw_rollRate, Raw_pitchRate, calib_roll_offset+fly_calib_roll_offset, calib_pitch_offset+fly_calib_pitch_offset);
 }
 
-void readMTF02() {
-    //处理光流数据
-    while (Serial2.available() > 0) {
-        uint8_t byteRead = Serial2.read();
-        // 调用mtf02.cpp的解析函数，把数据喂进去
-        micolink_decode(byteRead);
-    }
-}
-
-void readUWB() {
-    // 接收缓冲区
-    static uint8_t buffer[12]; 
-    static int buffer_index = 0;
-
-    // ============================================================
-    // 不断读取串口数据并解析
-    // ============================================================
-    while (Serial3.available() > 0) {
-        uint8_t byte = Serial3.read();
-
-        // ---------------- 状态机：匹配三字节帧头 ----------------
-        if (buffer_index == 0) {
-        if (byte == 0x01) buffer[buffer_index++] = byte;
-        }
-        else if (buffer_index == 1) {
-        if (byte == 0x00) buffer[buffer_index++] = byte;
-        else buffer_index = 0; // 匹配失败，重置
-        }
-        else if (buffer_index == 2) {
-        if (byte == 0x02) buffer[buffer_index++] = byte;
-        else buffer_index = 0; // 匹配失败，重置
-        }
-        // ---------------- 读取后续9字节数据 ----------------
-        else if (buffer_index > 2 && buffer_index < 12) {
-        buffer[buffer_index++] = byte;
-
-        // ---------------- 收满12字节，解析一帧 ----------------
-        if (buffer_index >= 12) {
-            // 保存帧头
-            for (int i = 0; i < 3; i++) current_frame.frame_header[i] = buffer[i];
-            
-            // 解析 X, Y, Z
-            for (int i = 0; i < 3; i++) {
-            current_frame.pos[i] = readInt24LE(&buffer[3 + i*3]);
-            }
-            
-            // 转换单位并更新标志
-            processFrameData();
-            
-            // 重置缓冲区，准备下一帧
-            buffer_index = 0;
-        }
-        }
-    }
-}
-
 void readT265(){   
     while (Serial1.available()) {
         t265.processByte(Serial1.read());
@@ -907,232 +753,31 @@ void readT265(){
     // t265.printStats();
 }
 
-void Cal_MTF02_Position(int MTF_dx_raw, int MTF_dy_raw, float MTF_height) {
-	//以下参考 《飞 控 端 调 试 光 流 方 法 说 明.pdf》文档
-    // ============================================================
-    // 1. 时间计算：获取函数调用间隔 dt (单位：秒)
-    // ============================================================
-    static float last_time = 0;           // 静态变量：记录上一次调用的时间戳 (单位：微秒 us)
-    static bool is_first_call = true;     // 静态变量：首次调用标志位，用于初始化时间
-    static float last_height = 0.0f;          // 静态变量：记录上一次的高度，用于计算高度变化率
-
-    if(is_first_call) {
-        last_time = micros();             // 首次调用仅初始化时间戳，不进行计算
-        is_first_call = false;
-        last_height = MTF_height; // 初始化高度
-        return; // 首次调用不计算速度，直接返回
-    }
-    
-    float dt = (micros() - last_time) / 1000000.0f; // 计算时间间隔：(当前时间 - 上次时间) / 1e6，单位从微秒转为秒
-    last_time = micros();                 // 更新上次时间戳为当前时间，供下次调用使用
-
-    // ============================================================
-    // 2. 光流低通滤波：滤除光流原始数据的高频噪声
-    // 滤波系数：0.15 (新数据权重) + 0.85 (历史数据权重)
-    // ============================================================
-    static float LPF_MTF_dx = 0.0f;      // 静态变量：光流X轴数据的低通滤波结果
-    static float LPF_MTF_dy = 0.0f;      // 静态变量：光流Y轴数据的低通滤波结果
-    
-    LPF_MTF_dx = 0.15f * (float)MTF_dx_raw + 0.85f * LPF_MTF_dx; // 一阶低通滤波：X轴光流数据
-    LPF_MTF_dy = 0.15f * (float)MTF_dy_raw + 0.85f * LPF_MTF_dy; // 一阶低通滤波：Y轴光流数据
-
-    float MTF_fixed_dx = LPF_MTF_dx;     // 局部变量：暂存滤波后的X轴光流数据，用于后续计算
-    float MTF_fixed_dy = LPF_MTF_dy;     // 局部变量：暂存滤波后的Y轴光流数据，用于后续计算
-
-    // ============================================================
-    // 3. 陀螺仪延时对齐：补偿光流传感器的硬件延时
-    // 使用循环队列类，将陀螺仪数据回溯到光流数据的时间点
-    // ============================================================
-    static float LPF_Delay_pitchRate = 0.0f; // 静态变量：延时后俯仰角速度的低通结果
-    static float LPF_Delay_rollRate = 0.0f;  // 静态变量：延时后横滚角速度的低通结果
-
-    pitchDelay.update(Raw_pitchRate);    // 将当前俯仰角速度存入循环延时队列
-    rollDelay.update(Raw_rollRate);      // 将当前横滚角速度存入循环延时队列
-    
-    float Delay_Raw_pitchRate = pitchDelay.getDelayed(2.5f); // 从队列中取出 2.5 个周期前的俯仰角速度
-    float Delay_Raw_rollRate = rollDelay.getDelayed(2.5f);   // 从队列中取出 2.5 个周期前的横滚角速度
-
-    // 【关键】旧代码参数：延时后增益补偿 (1.7 / 1.5)
-    // 作用：校准陀螺仪和光流之间的增益匹配
-    Delay_Raw_pitchRate *= 1.7f;         // 俯仰角速度增益补偿
-    Delay_Raw_rollRate *= 1.5f;          // 横滚角速度增益补偿
-
-    // 陀螺仪低通滤波 (旧代码参数：0.15/0.85)
-    // 对延时并增益补偿后的陀螺仪数据再做一次低通滤波，进一步平滑噪声
-    LPF_Delay_pitchRate = 0.15f * Delay_Raw_pitchRate + 0.85f * LPF_Delay_pitchRate; // 延时后俯仰角速度低通滤波
-    LPF_Delay_rollRate = 0.15f * Delay_Raw_rollRate + 0.85f * LPF_Delay_rollRate; // 延时后横滚角速度低通滤波
-
-    // ============================================================
-    // 4. 光流旋转补偿：抵消飞机自身旋转带来的光流干扰
-    // 目的：使得飞机在只有旋转没有平移时，光流最终输出接近零
-    // 补偿系数：1.0 (直接相减/相加)
-    // ============================================================
-    MTF_fixed_dx = MTF_fixed_dx - LPF_Delay_pitchRate; // 从光流X轴中减去俯仰旋转分量
-    MTF_fixed_dy = MTF_fixed_dy + LPF_Delay_rollRate; // 从光流Y轴中加上横滚旋转分量
-
-    // ============================================================
-    // 5. 单位转换 (旧代码参数：直接除以 100.0f)
-    // 作用：将光流原始数据转换为 m/s@1m (即 rad/s)
-    // 物理意义：rad/s 表示在 1 米高度下对应的线速度 (m/s)
-    // ============================================================
-    MTF_fixed_dx /= 100.0f;  // 转换为m/s@1m(即rad/s)
-    MTF_fixed_dy /= 100.0f;  // 转换为m/s@1m(即rad/s)
-
-    // ============================================================
-    // 6. 结合高度 (旧代码参数：除以 1000.0f，mm->m)
-    // 作用：根据当前飞行高度，将 rad/s 转换为实际的线速度 (m/s)
-    // ============================================================
-    static float last_valid_height = 280.0f; // 静态变量：记录上一次的有效高度，初始默认28cm
-    if(MTF_height > 50.0f) {                 // 高度有效性判断：只有高度 > 5cm 才认为数据有效
-        last_valid_height = MTF_height;       // 更新有效高度
-    }
-    float used_height = last_valid_height;    // 局部变量：使用的高度值（无效时用上一次的有效值）
-
-    MTF_fixed_dx *= (used_height / 1000.0f);  // 结合高度计算X轴线速度：rad/s * m = m/s
-    MTF_fixed_dy *= (used_height / 1000.0f);  // 结合高度计算Y轴线速度：rad/s * m = m/s
-
-    // ============================================================
-    // 7. 积分得到位移 (单位：m)
-    // 积分公式：位移 = 速度 × 时间
-    // ============================================================
-    MTF_PosX += MTF_fixed_dx * dt; // X轴位移累加：当前位移 += 当前速度 × 时间间隔
-    MTF_PosY += MTF_fixed_dy * dt; // Y轴位移累加：当前位移 += 当前速度 × 时间间隔
-
-    // ============================================================
-    // 8. 最终速度低通滤波 (旧代码参数：0.25/0.75)
-    // 作用：对最终计算出的线速度做低通滤波，供位置PID控制器使用
-    // 滤波系数：0.25 (新速度权重) + 0.75 (历史速度权重)
-    // ============================================================
-    MTF_measured_X_speed = 0.25f * MTF_fixed_dx + 0.75f * MTF_measured_X_speed; // X轴最终速度低通滤波
-    MTF_measured_Y_speed = 0.25f * MTF_fixed_dy + 0.75f * MTF_measured_Y_speed; // Y轴最终速度低通滤波
-
-    // ============================================================
-    // 新增功能：加速度计融合光流滤波
-    // ============================================================
-    float H_accel_X;
-    float H_accel_Y;
-    get_Horizontal_heading_Acc(H_accel_X, H_accel_Y); // 获取水平航向坐标系下的加速度
-
-    static float X_speed_fuse_acc_without_filter = 0.0f; // 静态变量：未滤波的速度融合结果
-    static float Y_speed_fuse_acc_without_filter = 0.0f;
-
-    X_speed_fuse_acc_without_filter = 0.95f * (X_speed_fuse_acc_without_filter + H_accel_X * dt) + 0.05f * MTF_fixed_dx;
-    Y_speed_fuse_acc_without_filter = 0.95f * (Y_speed_fuse_acc_without_filter + H_accel_Y * dt) + 0.05f * MTF_fixed_dy;
-
-    MTF_measured_X_speed_fuse_acc = 0.25f * X_speed_fuse_acc_without_filter + 0.75f * MTF_measured_X_speed_fuse_acc;
-    MTF_measured_Y_speed_fuse_acc = 0.25f * Y_speed_fuse_acc_without_filter + 0.75f * MTF_measured_Y_speed_fuse_acc;
-
-    MTF_PosX_fuse_acc = 0.9f * (MTF_PosX_fuse_acc + X_speed_fuse_acc_without_filter * dt) + 0.1f * MTF_PosX; // 位置融合：加速度积分位置与光流位置的融合
-    MTF_PosY_fuse_acc = 0.9f * (MTF_PosY_fuse_acc + Y_speed_fuse_acc_without_filter * dt) + 0.1f * MTF_PosY;
-
-    // ============================================================
-    // 9. 计算高度维度的位移和速度 
-    // ============================================================
-    MTF_Height = MTF_height / 1000.0f; // 高度转换为米
-    float height_speed = (MTF_Height - last_height) / dt; // 高度速度计算：当前高度 - 上次高度 / 时间间隔
-    MTF_measured_Height_speed = 0.3f * height_speed + 0.7f * MTF_measured_Height_speed; // 高度速度低通滤波
-
-    last_height = MTF_Height; // 更新上次高度
-}
-
-void Cal_UWB_Position()
-{
-
-
-	get_WorldAcc(World_AccX, World_AccY);//m/s^2
-    // EKF融合位置和速度
-    int Is_UWB_X_Used;
-    int Is_UWB_Y_Used;
-	Is_UWB_X_Used = ekfX.update(World_AccX, real_pos[0], Is_UWB_work);
-    Is_UWB_Y_Used = ekfY.update(World_AccY, real_pos[1], Is_UWB_work);
-    Is_UWB_work = 0; // 使用完毕后重置标志，等待下一帧数据更新
-    if(Is_UWB_X_Used && Is_UWB_Y_Used) 
-    {
-        Is_UWB_Used = 1; // EKF成功使用UWB数据进行更新
-    }
-    else
-    {
-        Is_UWB_Used = 0; // EKF未使用UWB数据
-    }
-  	ekf_X.pos = ekfX.getPos();
-  	ekf_X.speed = ekfX.getSpeed();
-  	ekf_Y.pos = ekfY.getPos();
-  	ekf_Y.speed = ekfY.getSpeed();
-
-    accel_bias_X = ekfX.getAccelBias();
-    accel_bias_Y = ekfY.getAccelBias();
-}
-
-void cal_Position_PID()
-{
-    float currentPosX, currentPosY;
-    // 读取配置的数据源
-    switch(CURRENT_POS_SOURCE) {
-        case PositionSource::UWB_IMU:
-            currentPosX = ekf_X.pos;
-            currentPosY = ekf_Y.pos;
-            break;
-        case PositionSource::OPTICAL_FLOW:
-            currentPosX = MTF_PosX_fuse_acc;
-            currentPosY = MTF_PosY_fuse_acc;
-            // currentPosX = ekf_X.pos;
-            // currentPosY = ekf_Y.pos;
-            break;
-        case PositionSource::OPTICAL_FLOW_IMU:
-            currentPosX = MTF_PosX_fuse_acc;
-            currentPosY = MTF_PosY_fuse_acc;
-            break;
-        default:
-            currentPosX = MTF_PosX; // 默认回退到纯光流数据
-            currentPosY = MTF_PosY;
-            break;
-    }
-    pidController.calCurrentPosXPID(currentPosX, target_X_Position);
-    pidController.calCurrentPosYPID(currentPosY, target_Y_Position);
-    // Serial.print(target_Y_Position);Serial.print(",");
-    // Serial.print(target_Y_Position+0.1);Serial.print(",");
-    // Serial.print(target_Y_Position-0.1);Serial.print(",");
-    // Serial.print(MTF_PosY);Serial.print(",");
-    // Serial.print(MTF_PosX);Serial.println();
-}
-
-void cal_Speed_PID()
-{
-    float currentSpeedX, currentSpeedY;
-    // 固定读取配置的数据源
-    switch(CURRENT_POS_SOURCE) {
-        case PositionSource::UWB_IMU:
-            currentSpeedX = ekf_X.speed;
-            currentSpeedY = ekf_Y.speed;
-            break;
-        case PositionSource::OPTICAL_FLOW:
-            currentSpeedX = MTF_measured_X_speed;
-            currentSpeedY = MTF_measured_Y_speed;
-            break;
-        case PositionSource::OPTICAL_FLOW_IMU:
-            currentSpeedX = MTF_measured_X_speed_fuse_acc;
-            currentSpeedY = MTF_measured_Y_speed_fuse_acc;
-            break;
-        default:
-            currentSpeedX = MTF_measured_X_speed; // 默认回退到纯光流数据
-            currentSpeedY = MTF_measured_Y_speed;
-            break;
-    }
-    target_X_Speed = pidController.getPosXCorrect();
-    target_Y_Speed = pidController.getPosYCorrect();
-    pidController.calCurrentSpeedXPID(currentSpeedX, target_X_Speed);
-    pidController.calCurrentSpeedYPID(currentSpeedY, target_Y_Speed);
-    // Serial.print(target_Y_Speed);Serial.print(",");
-    // Serial.print(target_Y_Speed+0.1);Serial.print(",");
-    // Serial.print(target_Y_Speed-0.1);Serial.print(",");
-    // Serial.print(MTF_measured_Y_speed);Serial.println();
-}
-
 void cal_Height_PID()
 {
-    pidController.calCurrentHeightPID(MTF_Height, target_Height);
+    // 用 T265 Z轴 替代 MTF02 高度数据
+    static float last_t265_Z = 0.0f;
+    static float t265_height_speed = 0.0f;
+    static unsigned long last_cal_time = 0;
+    static bool is_first_call = true;
+
+    if (is_first_call) {
+        last_t265_Z = t265_Z;
+        last_cal_time = micros();
+        is_first_call = false;
+        return;
+    }
+
+    float dt = (micros() - last_cal_time) / 1000000.0f;
+    last_cal_time = micros();
+
+    float height_speed = (t265_Z - last_t265_Z) / dt;
+    t265_height_speed = 0.3f * height_speed + 0.7f * t265_height_speed;
+    last_t265_Z = t265_Z;
+
+    pidController.calCurrentHeightPID(t265_Z, target_Height);
     target_Height_Speed = pidController.getHeightCorrect();
-    pidController.calCurrentHeightRatePID(MTF_measured_Height_speed, target_Height_Speed);
+    pidController.calCurrentHeightRatePID(t265_height_speed, target_Height_Speed);
 }
 
 void read_remote_control() {
@@ -1299,100 +944,13 @@ void pwmReceiveYaw() {
 }
 
 void debugPrint() {
-    // t265.checkTimeout();
-    // t265.printPose();
-    // t265.printStats();
-
-    // 可以在串口打印当前状态以便调试
-    // Serial.print("State: "); 
-    // if(state == FlightState::PROTECT) Serial.print("PROTECT");
-    // else if(state == FlightState::INIT) Serial.print("INIT");
-    // else if(state == FlightState::CALIBRATE) Serial.print("CALIB");
-    // else Serial.print("FLY");
-    // Serial.print(" | ");
-
-    // Serial.print(receiver_input[0]);Serial.print(",");
-    // Serial.print(receiver_input[1]);Serial.print(",");
-    // Serial.print(receiver_input[2]);Serial.print(",");
-    // Serial.print(receiver_input[3]);Serial.print(",");
-
-    // Serial.print(targetRoll,5);Serial.print(",");Serial.print(targetRollRate,5);Serial.print(",");Serial.println(rollOut,5);
-
-	// Serial.print("50hz:");
-    // if(Is_UWB_work) {
-    //     Serial.print(ekf_X.pos);Serial.print(",");
-    //     Serial.print(ekf_Y.pos);Serial.print(",");
-    // }
-
-    //图形化输出调试
-    // Serial.print(Is_UWB_Used);
-    // Serial.print(",");
-    // Serial.print(ekf_X.pos);
-    // Serial.print(",");
-    // Serial.print(ekf_Y.pos);
-    // Serial.print(",");
-    // Serial.print(real_pos[0]);
-    // Serial.print(",");
-    // // Serial.print(real_pos[1]);
-    // // Serial.print(200);  Serial.print(",");
-    // Serial.print(targetRollRate);  Serial.print(",");   // 目标Roll角速度
-    // Serial.print(rollRate_200hz);  Serial.print(",");   // 实际Roll角速度
-    // Serial.print(targetPitchRate); Serial.print(",");   // 目标Pitch角速度
-    // Serial.print(pitchRate_200hz); Serial.print(",");   // 实际Pitch角速度
-
-    // Serial.print(yawOut);
-    // Serial.print(",");
-    // Serial.print(targetYawRate);
-    // Serial.print(",");
-    // Serial.println(yawRate_200hz);
-    // Serial.print(targetYawRate-10);
-    // Serial.print(",");
-    // Serial.print(targetYawRate+10);
-
-    // Serial.print(yaw);
-    // Serial.print(",");
-    // Serial.print(targetYaw);
-    // Serial.print(",");
-    // Serial.print(targetYaw-10);
-    // Serial.print(",");
-    // Serial.print(targetYaw+10);
-
-
-    // Serial.print(accel_bias_X, 6);
-    // Serial.print(",");
-    // Serial.print(accel_bias_Y, 6);
-    // Serial.print(",");
-
-    // Serial.print(MTF_PosX);
-    // Serial.print(",");
-    // Serial.print(MTF_PosY);
-    // Serial.print(",");
-    // Serial.print(LPF_real_pos_X);
-    // Serial.print(",");
-    // Serial.print(LPF_real_pos_Y);
-    // Serial.print(ekf_X.pos);
-    // Serial.print(",");
-    // Serial.print(ekf_Y.pos);
-    // Serial.print(",");
-    // Serial.print(ekf_X.speed);
-    // Serial.print(",");
-    // Serial.print(MTF_measured_X_speed);
-    // Serial.print(",");
-    // Serial.print(ekf_Y.speed);
-    // Serial.print(",");
-    // Serial.print(MTF_measured_Y_speed);
-    // Serial.print(targetRoll,5);Serial.print(","); Serial.print(targetPitch,5); Serial.print(",");
+    // 当前debug输出：roll, pitch, yaw + 4路电机PWM
+    // 可通过注释/反注释下方串口打印来切换调试信息
 
 	Serial.print(roll);Serial.print(",");
 	Serial.print(pitch);Serial.print(",");
     Serial.print(yaw);Serial.print(",");
 
-
-    // Serial.print(targetRollRate);Serial.print(",");
-    // Serial.print(gx);Serial.print(",");
-    // Serial.print(targetPitchRate);Serial.print(",");
-    // Serial.print(gy);Serial.print(",");
-    
     Serial.print(ESC_PWM[0]);Serial.print(",");
     Serial.print(ESC_PWM[1]);Serial.print(",");
     Serial.print(ESC_PWM[2]);Serial.print(",");
