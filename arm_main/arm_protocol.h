@@ -18,7 +18,7 @@
 #define CMD_HOME            0x01  // 归零所有舵机
 #define CMD_MOVE_JOINT      0x02  // 手动关节控制 [arm_num:1B][angles:4xfloat]
 #define CMD_MOVE_POSE       0x03  // 逆解位置控制 [arm_num:1B][x:float][y:float][z:float]
-#define CMD_FAN_CTRL        0x04  // 风扇控制       [throttle:uint16]
+#define CMD_FAN_CTRL        0x04  // 风扇控制       [arm_num:1B][throttle:uint16]
 #define CMD_AUTO_START      0x05  // 启动工作序列
 #define CMD_STOP            0x06  // 急停
 

@@ -37,8 +37,9 @@
 struct ArmState {
     bool moving;
     bool auto_active;
-    uint16_t fan_throttle;
+    uint16_t fan_throttle[2];  // [0]=Arm1, [1]=Arm2
     bool fsr[2];
+    uint16_t laser_distance; // VL53L1X 激光测距 (mm)
     int8_t angles_arm1[4];   // 角度 (度, -127~127)
     int8_t angles_arm2[4];
     bool fresh;               // 是否有新数据
@@ -57,7 +58,7 @@ void arm_comm_init();
 void arm_send_home();
 void arm_send_move_joint(uint8_t arm_num, float a1, float a2, float a3, float a4);
 void arm_send_move_pose(uint8_t arm_num, float x, float y, float z);
-void arm_send_fan_ctrl(uint16_t throttle);
+void arm_send_fan_ctrl(uint8_t arm_num, uint16_t throttle);
 void arm_send_auto_start();
 void arm_send_stop();
 
@@ -79,5 +80,10 @@ void arm_request_stop();    // 请求急停
 // 决策逻辑 (50Hz调用, 在状态机之后)
 // ============================================================
 void arm_decision_logic();
+
+// ============================================================
+// 串口命令解析 (从 FC USB 串口手动发指令给 Arm)
+// ============================================================
+void arm_handle_serial();
 
 #endif

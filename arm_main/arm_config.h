@@ -16,18 +16,18 @@ volatile float SERVO_ARM2[4] = {1500, 1500, 1500, 1500};
 
 // Arm1: 4 个关节的标定 PWM
 const float SERVO_ARM1_CALIB_ZERO[4]    = {1500, 1500, 1500, 1500};
-const float SERVO_ARM1_CALIB_PLUS90[4]  = { 900, 2100, 2100,  900};
-const float SERVO_ARM1_CALIB_MINUS90[4] = {2100,  900,  900, 2100};
+const float SERVO_ARM1_CALIB_PLUS90[4]  = {2500, 2500, 2500,  500};
+const float SERVO_ARM1_CALIB_MINUS90[4] = {1500,  500,  500, 2500};
 
 // Arm2: 4 个关节的标定 PWM
 const float SERVO_ARM2_CALIB_ZERO[4]    = {1500, 1500, 1500, 1500};
-const float SERVO_ARM2_CALIB_PLUS90[4]  = {2100,  900,  900, 2100};
-const float SERVO_ARM2_CALIB_MINUS90[4] = { 900, 2100, 2100,  900};
+const float SERVO_ARM2_CALIB_PLUS90[4]  = {2500,  500,  500, 2500};
+const float SERVO_ARM2_CALIB_MINUS90[4] = {1500, 2500, 2500, 500};
 
 /* ---------- 角度限位 (运动学角度, 单位: 度) ---------- */
-const float SERVO_ARM1_ANGLE_MIN[4] = {-90, -90, -90, -90};
+const float SERVO_ARM1_ANGLE_MIN[4] = {-90,  0 ,  0 , -90};
 const float SERVO_ARM1_ANGLE_MAX[4] = { 90,  90,  90,  90};
-const float SERVO_ARM2_ANGLE_MIN[4] = {-90, -90, -90, -90};
+const float SERVO_ARM2_ANGLE_MIN[4] = {-90,  0 ,  0 , -90};
 const float SERVO_ARM2_ANGLE_MAX[4] = { 90,  90,  90,  90};
 
 /* ---------- 舵机对象 ---------- */
@@ -66,15 +66,17 @@ float Angle_to_PWM(float angle, float calib_zero, float calib_plus90) {
   return angle * (calib_plus90 - calib_zero) / 90.0 + calib_zero;
 }
 
-/* --------- 涵道风扇 (ESC) --------- */
-const int FAN_ESC_PIN        = 3;
+/* --------- 涵道风扇 (ESC, 每臂一个) --------- */
+const int FAN_ESC_PIN_ARM1   = 8;
+const int FAN_ESC_PIN_ARM2   = 9;
 const int FAN_THROTTLE_MIN   = 1000;
 const int FAN_THROTTLE_MAX   = 2000;
-const int FAN_THROTTLE_ON    = 1400;
+const int FAN_THROTTLE_ON    = 1200;
 const int FAN_RAMP_DELAY     = 5;
 const int FAN_RAMP_STEP      = 20;
 
-Servo fan_esc;
-int fanCurrentThrottle = 1000;
+Servo fan_esc_arm1;
+Servo fan_esc_arm2;
+int fanThrottle[2] = {1000, 1000};   // [0]=Arm1, [1]=Arm2
 
 #endif

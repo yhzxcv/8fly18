@@ -6,6 +6,8 @@
 
 #include "arm_config.h"
 #include "arm_protocol.h"
+#include <VL53L1X.h>
+#include <Wire.h>
 #include <math.h>
 #ifndef PI
 #define PI 3.1415926
@@ -22,6 +24,7 @@
 #define SOLVE_INPUT   5
 #define WORK_IDLE     6
 #define WORKING       7
+#define FAN_DEBUG     8
 
 short state = IDLE;
 
@@ -185,6 +188,15 @@ short solve(Point3D target, JointAngles outputArray[], short arm_num) {
 }
 
 // ============================================================
+// VL53L1X 激光测距传感器 (I2C: SDA=A4, SCL=A5)
+// ============================================================
+VL53L1X laser_sensor;
+uint16_t laser_distance = 0;       // 最新测距值 (mm)
+bool laser_available = false;      // 传感器是否就绪
+unsigned long lastLaserRead = 0;
+#define LASER_READ_PERIOD_MS 100   // 100ms 读取一次 (10Hz)
+
+// ============================================================
 // 压力传感器
 // ============================================================
 const short fsr_pins[2] = { A0, A1 };
@@ -290,34 +302,42 @@ void initAllServo() {
 }
 
 // ============================================================
-// 风扇控制
+// 风扇控制 (每臂独立)
 // ============================================================
-void setFanThrottle(int target) {
+void setFanThrottle(short arm, int target) {
     target = constrain(target, FAN_THROTTLE_MIN, FAN_THROTTLE_MAX);
-    if (target > fanCurrentThrottle) {
-        for (int t = fanCurrentThrottle; t <= target; t += FAN_RAMP_STEP) {
-            fan_esc.writeMicroseconds(t);
+    Servo& esc = (arm == 1) ? fan_esc_arm1 : fan_esc_arm2;
+    int& cur = fanThrottle[arm - 1];
+
+    if (target > cur) {
+        for (int t = cur; t <= target; t += FAN_RAMP_STEP) {
+            esc.writeMicroseconds(t);
             delay(FAN_RAMP_DELAY);
         }
-    } else if (target < fanCurrentThrottle) {
-        for (int t = fanCurrentThrottle; t >= target; t -= FAN_RAMP_STEP) {
-            fan_esc.writeMicroseconds(t);
+    } else if (target < cur) {
+        for (int t = cur; t >= target; t -= FAN_RAMP_STEP) {
+            esc.writeMicroseconds(t);
             delay(FAN_RAMP_DELAY);
         }
     }
-    fan_esc.writeMicroseconds(target);
-    fanCurrentThrottle = target;
+    esc.writeMicroseconds(target);
+    cur = target;
 }
 
-void fanOn()  { if (fanCurrentThrottle < FAN_THROTTLE_ON) setFanThrottle(FAN_THROTTLE_ON); }
-void fanOff() { if (fanCurrentThrottle > FAN_THROTTLE_MIN) setFanThrottle(FAN_THROTTLE_MIN); }
+void fanOn(short arm)  { if (fanThrottle[arm - 1] < FAN_THROTTLE_ON) setFanThrottle(arm, FAN_THROTTLE_ON); }
+void fanOff(short arm) { if (fanThrottle[arm - 1] > FAN_THROTTLE_MIN) setFanThrottle(arm, FAN_THROTTLE_MIN); }
 
 void initFan() {
-    fan_esc.attach(FAN_ESC_PIN);
-    fan_esc.writeMicroseconds(FAN_THROTTLE_MIN);
-    fanCurrentThrottle = FAN_THROTTLE_MIN;
+    fan_esc_arm1.attach(FAN_ESC_PIN_ARM1);
+    fan_esc_arm1.writeMicroseconds(FAN_THROTTLE_MIN);
+    fanThrottle[0] = FAN_THROTTLE_MIN;
+
+    fan_esc_arm2.attach(FAN_ESC_PIN_ARM2);
+    fan_esc_arm2.writeMicroseconds(FAN_THROTTLE_MIN);
+    fanThrottle[1] = FAN_THROTTLE_MIN;
+
     delay(200);
-    Serial.println("Fan ESC initialized.");
+    Serial.println("Fan ESCs initialized. (Arm1: pin8, Arm2: pin9)");
 }
 
 // ============================================================
@@ -335,6 +355,7 @@ void process_fc_command(ArmFrame* frame) {
         }
 
         // ---- MOVE_JOINT: [arm_num:1B][angles:4xfloat] ----
+        // 注意: 第4关节由运动学约束决定 theta4 = -(theta2+theta3)
         case CMD_MOVE_JOINT: {
             if (frame->len < 1) break;
             short arm = frame->payload[0];
@@ -343,16 +364,23 @@ void process_fc_command(ArmFrame* frame) {
             float angles[4];
             if (frame->len >= 1 + 4 * 4) {  // 16 bytes for 4 floats
                 memcpy(angles, &frame->payload[1], 16);
-                for (short i = 0; i < 4; i++) {
-                    loadTarget(angles[i], i, arm);
-                }
+            } else if (frame->len >= 1 + 3 * 4) {  // 12 bytes for 3 floats
+                memcpy(angles, &frame->payload[1], 12);
+                angles[3] = 0;  // 下面会重算
+            }
+            // 强制运动学约束: theta4 = -(theta2 + theta3)
+            angles[3] = -(angles[1] + angles[2]);
+
+            for (short i = 0; i < 4; i++) {
+                loadTarget(angles[i], i, arm);
             }
 
             Serial.print("[FC] MOVE_JOINT arm="); Serial.print(arm);
             Serial.print(" a1="); Serial.print(angles[0]);
             Serial.print(" a2="); Serial.print(angles[1]);
             Serial.print(" a3="); Serial.print(angles[2]);
-            Serial.print(" a4="); Serial.println(angles[3]);
+            Serial.print(" a4="); Serial.print(angles[3]);
+            Serial.println(" (auto)");
 
             auto_work_active = false;
             startMove();
@@ -395,13 +423,17 @@ void process_fc_command(ArmFrame* frame) {
             break;
         }
 
-        // ---- FAN_CTRL: [throttle:uint16] ----
+        // ---- FAN_CTRL: [arm_num:1B][throttle:uint16] ----
         case CMD_FAN_CTRL: {
-            if (frame->len >= 2) {
+            if (frame->len >= 3) {
+                short arm = frame->payload[0];
                 uint16_t throttle;
-                memcpy(&throttle, &frame->payload[0], 2);
-                Serial.print("[FC] FAN_CTRL throttle="); Serial.println(throttle);
-                setFanThrottle(throttle);
+                memcpy(&throttle, &frame->payload[1], 2);
+                Serial.print("[FC] FAN_CTRL arm="); Serial.print(arm);
+                Serial.print(" throttle="); Serial.println(throttle);
+                if (arm == 1 || arm == 2) {
+                    setFanThrottle(arm, throttle);
+                }
             }
             uint8_t txBuf[32];
             uint8_t len = arm_build_ack(txBuf);
@@ -427,7 +459,8 @@ void process_fc_command(ArmFrame* frame) {
             moving = false;
             auto_work_active = false;
             pending_fc_done = false;
-            fanOff();
+            fanOff(1);
+            fanOff(2);
             uint8_t txBuf[32];
             uint8_t len = arm_build_ack(txBuf);
             Serial1.write(txBuf, len);
@@ -445,17 +478,21 @@ void process_fc_command(ArmFrame* frame) {
 // 发送状态上报到 FC
 // ============================================================
 void sendStatus() {
-    // payload: [moving:1B][auto_active:1B][fan_throttle:uint16][fsr:2B]
-    //           [arm1_angles:4B][arm2_angles:4B]
-    uint8_t payload[16];
+    // payload v3: [moving:1B][auto:1B][fan1:2B][fan2:2B][fsr:2B][laser:2B]
+    //              [arm1_angles:4B][arm2_angles:4B] = 18 bytes
+    uint8_t payload[18];
     payload[0] = moving ? 1 : 0;
     payload[1] = auto_work_active ? 1 : 0;
 
-    uint16_t fan = fanCurrentThrottle;
-    memcpy(&payload[2], &fan, 2);
+    uint16_t fan1 = fanThrottle[0];
+    uint16_t fan2 = fanThrottle[1];
+    memcpy(&payload[2], &fan1, 2);
+    memcpy(&payload[4], &fan2, 2);
 
-    payload[4] = fsrs_cur[0] ? 1 : 0;
-    payload[5] = fsrs_cur[1] ? 1 : 0;
+    payload[6] = fsrs_cur[0] ? 1 : 0;
+    payload[7] = fsrs_cur[1] ? 1 : 0;
+
+    memcpy(&payload[8], &laser_distance, 2);
 
     // 当前舵机角度 (PWM → 角度, 粗略)
     for (short i = 0; i < 4; i++) {
@@ -465,12 +502,12 @@ void sendStatus() {
         int8_t angle2 = (int8_t)constrain(
             PWM_to_Angle(SERVO_ARM2[i], SERVO_ARM2_CALIB_ZERO[i], SERVO_ARM2_CALIB_PLUS90[i]),
             -127, 127);
-        payload[6 + i]     = angle1;
-        payload[10 + i]    = angle2;
+        payload[10 + i] = angle1;
+        payload[14 + i] = angle2;
     }
 
     uint8_t txBuf[32];
-    uint8_t len = arm_build_response(txBuf, RSP_STATUS, payload, 14);
+    uint8_t len = arm_build_response(txBuf, RSP_STATUS, payload, 18);
     Serial1.write(txBuf, len);
 }
 
@@ -488,7 +525,7 @@ void updateAutoWork() {
 
     switch (auto_work_state) {
         case 0:  // 抬起 → 风扇关
-            fanOff();
+            fanOff(1);
             loadTarget(0, 0, 1); loadTarget(0, 1, 1);
             loadTarget(0, 2, 1); loadTarget(0, 3, 1);
             startMove();
@@ -507,7 +544,7 @@ void updateAutoWork() {
             break;
 
         case 2:  // 下压 → 风扇开
-            fanOn();
+            fanOn(1);
             loadTarget(-40, 0, 1); loadTarget(20, 1, 1);
             loadTarget(20, 2, 1); loadTarget(-40, 3, 1);
             startMove();
@@ -532,7 +569,7 @@ void updateAutoWork() {
 // ============================================================
 void to_idle() {
     state = IDLE;
-    Serial.println("Arms ready. FC on Serial1. t=test s=solve w=auto i=init");
+    Serial.println("Arms ready. FC on Serial1. t=test s=solve w=auto f=fan i=init");
 }
 
 void idleMode() {
@@ -559,6 +596,11 @@ void idleMode() {
         Serial.println("Press s to start, p to stop, q to quit.");
         return;
     }
+    if (input == "f") {
+        state = FAN_DEBUG;
+        Serial.println("Fan debug. 1/2=arm, on/off/0-2000, q=quit.");
+        return;
+    }
     else {
         Serial.println("Unknown cmd");
         return;
@@ -572,6 +614,52 @@ void initMode() {
     initAllServo();
     Serial.println("Initialize complete.");
     to_idle();
+}
+
+// ============================================================
+// 交互模式 — FAN DEBUG
+// ============================================================
+void fanDebugMode() {
+    if (!Serial.available()) return;
+    String input = Serial.readStringUntil('\n');
+    input.trim();
+    if (input == "q") { to_idle(); return; }
+
+    // 解析: <arm> <cmd>  如 "1 on", "2 1500", "1 off"
+    short sp = input.indexOf(' ');
+    if (sp == -1) {
+        Serial.println("Usage: <1|2> <on|off|0-2000>  q=quit");
+        return;
+    }
+    short arm = input.substring(0, sp).toInt();
+    String cmd = input.substring(sp + 1);
+    cmd.trim();
+
+    if (arm != 1 && arm != 2) {
+        Serial.println("Arm must be 1 or 2.");
+        return;
+    }
+
+    if (cmd == "on") {
+        fanOn(arm);
+        Serial.print("Fan"); Serial.print(arm);
+        Serial.print(" ON  (thr="); Serial.print(fanThrottle[arm - 1]);
+        Serial.println(")");
+    } else if (cmd == "off") {
+        fanOff(arm);
+        Serial.print("Fan"); Serial.print(arm);
+        Serial.print(" OFF (thr="); Serial.print(fanThrottle[arm - 1]);
+        Serial.println(")");
+    } else {
+        int thr = cmd.toInt();
+        if (thr >= FAN_THROTTLE_MIN && thr <= FAN_THROTTLE_MAX) {
+            setFanThrottle(arm, thr);
+            Serial.print("Fan"); Serial.print(arm);
+            Serial.print(" -> "); Serial.println(thr);
+        } else {
+            Serial.println("Bad throttle. Range 1000-2000.");
+        }
+    }
 }
 
 // ============================================================
@@ -718,10 +806,26 @@ void setup() {
 
     initAttachServo();
     initFan();
+
+    // ---- VL53L1X 激光传感器初始化 ----
+    Wire.begin();
+    Wire.setClock(400000);  // 400kHz I2C
+    laser_sensor.setTimeout(500);
+    if (laser_sensor.init()) {
+        laser_sensor.setDistanceMode(VL53L1X::Long);
+        laser_sensor.setMeasurementTimingBudget(50000);  // 50ms budget
+        laser_sensor.startContinuous(50);  // 50ms 采样周期 (20Hz)
+        laser_available = true;
+        Serial.println("VL53L1X laser sensor ready.");
+    } else {
+        laser_available = false;
+        Serial.println("ERROR: VL53L1X not detected! Check wiring.");
+    }
+
     initAllServo();
 
     Serial.println("Arms ready. FC on Serial1, debug on Serial.");
-    Serial.println("t=test s=solve w=auto i=init");
+    Serial.println("t=test s=solve w=auto f=fan i=init");
 }
 
 // ============================================================
@@ -747,6 +851,7 @@ void loop() {
         case SOLVE_INPUT:  solveInputMode();   break;
         case WORK_IDLE:    workidleMode();     break;
         case WORKING:      workingMode();      break;
+        case FAN_DEBUG:    fanDebugMode();     break;
         default:           state = IDLE;       break;
     }
 
@@ -766,14 +871,35 @@ void loop() {
     // ---------- 4. 自动工作序列 ----------
     updateAutoWork();
 
-    // ---------- 5. 定期读取 FSR ----------
+    // ---------- 5. 定期读取 VL53L1X 激光 ----------
+    if (laser_available && millis() - lastLaserRead >= LASER_READ_PERIOD_MS) {
+        if (laser_sensor.dataReady()) {
+            laser_distance = laser_sensor.read();
+        }
+        lastLaserRead = millis();
+    }
+
+    // ---------- 6. 定期读取 FSR ----------
     static unsigned long lastFSR = 0;
     if (millis() - lastFSR >= 500) {
         readfsr();
         lastFSR = millis();
+
+        // ---- 传感器实时输出 (激光 + 压力) ----
+        Serial.print("[SENSOR] Laser: ");
+        Serial.print(laser_distance);
+        Serial.print(" mm | FSR0: ");
+        Serial.print(fsrs[0]);
+        Serial.print(" (");
+        Serial.print(fsrs_cur[0] ? "ON" : "OFF");
+        Serial.print(") | FSR1: ");
+        Serial.print(fsrs[1]);
+        Serial.print(" (");
+        Serial.print(fsrs_cur[1] ? "ON" : "OFF");
+        Serial.println(")");
     }
 
-    // ---------- 6. 定期状态上报 ----------
+    // ---------- 7. 定期状态上报 ----------
     if (millis() - lastStatusTime >= STATUS_PERIOD_MS) {
         sendStatus();
         lastStatusTime = millis();

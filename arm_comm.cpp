@@ -24,6 +24,18 @@ static uint8_t  p_chk   = 0;
 static bool     p_done  = false;   // 完整帧就绪
 
 // ============================================================
+// 初始化
+// ============================================================
+void arm_comm_init() {
+    // Serial2.begin(115200) 已在 initHardware() 中调用
+    arm_state.moving = false;
+    arm_state.auto_active = false;
+    arm_state.fresh = false;
+    last_cmd = 0xFF;
+    cmd_pending = false;
+}
+
+// ============================================================
 // 发送帧
 // ============================================================
 static void arm_send_frame(uint8_t cmd, const uint8_t* payload, uint8_t len) {
@@ -69,10 +81,11 @@ void arm_send_move_pose(uint8_t arm_num, float x, float y, float z) {
     arm_send_frame(ARM_CMD_MOVE_POSE, p, 13);
 }
 
-void arm_send_fan_ctrl(uint16_t throttle) {
-    uint8_t p[2];
-    memcpy(p, &throttle, 2);
-    arm_send_frame(ARM_CMD_FAN_CTRL, p, 2);
+void arm_send_fan_ctrl(uint8_t arm_num, uint16_t throttle) {
+    uint8_t p[3];
+    p[0] = arm_num;
+    memcpy(&p[1], &throttle, 2);
+    arm_send_frame(ARM_CMD_FAN_CTRL, p, 3);
 }
 
 void arm_send_auto_start() {
@@ -152,15 +165,33 @@ void arm_process_response() {
                     break;
 
                 case ARM_RSP_STATUS:
-                    if (p_len >= 14) {
+                    // payload v3 (18 bytes):
+                    // [moving:1][auto:1][fan1:2][fan2:2][fsr:2][laser:2][arm1:4][arm2:4]
+                    if (p_len >= 18) {
                         arm_state.moving      = p_buf[0];
                         arm_state.auto_active = p_buf[1];
-                        memcpy(&arm_state.fan_throttle, &p_buf[2], 2);
-                        arm_state.fsr[0]      = p_buf[4];
-                        arm_state.fsr[1]      = p_buf[5];
+                        memcpy(&arm_state.fan_throttle[0], &p_buf[2], 2);
+                        memcpy(&arm_state.fan_throttle[1], &p_buf[4], 2);
+                        arm_state.fsr[0]      = p_buf[6];
+                        arm_state.fsr[1]      = p_buf[7];
+                        memcpy(&arm_state.laser_distance, &p_buf[8], 2);
                         for (int i = 0; i < 4; i++) {
-                            arm_state.angles_arm1[i] = p_buf[6 + i];
-                            arm_state.angles_arm2[i] = p_buf[10 + i];
+                            arm_state.angles_arm1[i] = p_buf[10 + i];
+                            arm_state.angles_arm2[i] = p_buf[14 + i];
+                        }
+                        arm_state.fresh = true;
+                    } else if (p_len >= 16) {
+                        // 向后兼容 v2 (无激光数据)
+                        arm_state.moving      = p_buf[0];
+                        arm_state.auto_active = p_buf[1];
+                        memcpy(&arm_state.fan_throttle[0], &p_buf[2], 2);
+                        memcpy(&arm_state.fan_throttle[1], &p_buf[4], 2);
+                        arm_state.fsr[0]      = p_buf[6];
+                        arm_state.fsr[1]      = p_buf[7];
+                        arm_state.laser_distance = 0;
+                        for (int i = 0; i < 4; i++) {
+                            arm_state.angles_arm1[i] = p_buf[8 + i];
+                            arm_state.angles_arm2[i] = p_buf[12 + i];
                         }
                         arm_state.fresh = true;
                     }
@@ -193,4 +224,184 @@ void arm_request_auto() {
 
 void arm_request_stop() {
     arm_send_stop();    // STOP 始终立即发送
+}
+
+// ============================================================
+// 串口命令解析 (从 FC USB 串口手动发指令给 Arm)
+// 在 loop() 中调用，非阻塞
+// ============================================================
+void arm_handle_serial() {
+    static char  cmd_buf[64];
+    static uint8_t cmd_idx = 0;
+
+    while (Serial.available()) {
+        char c = Serial.read();
+        if (c == '\n' || c == '\r') {
+            if (cmd_idx == 0) continue;  // 空行跳过
+
+            cmd_buf[cmd_idx] = '\0';
+            cmd_idx = 0;
+
+            // ---- 解析命令 ----
+            char* token = strtok(cmd_buf, " ");
+            if (!token) continue;
+
+            // --- home ---
+            if (strcmp(token, "home") == 0) {
+                arm_request_home();
+                Serial.println("[ARM] Sent HOME");
+            }
+            // --- auto ---
+            else if (strcmp(token, "auto") == 0) {
+                arm_request_auto();
+                Serial.println("[ARM] Sent AUTO_START");
+            }
+            // --- stop ---
+            else if (strcmp(token, "stop") == 0) {
+                arm_request_stop();
+                Serial.println("[ARM] Sent STOP");
+            }
+            // --- fan <arm> <throttle> ---
+            else if (strcmp(token, "fan") == 0) {
+                char* arg1 = strtok(NULL, " ");
+                char* arg2 = strtok(NULL, " ");
+                if (arg1 && arg2) {
+                    uint8_t arm = atoi(arg1);
+                    uint16_t t  = atoi(arg2);
+                    if ((arm == 1 || arm == 2) && t <= 2000) {
+                        arm_send_fan_ctrl(arm, t);
+                        Serial.print("[ARM] Sent FAN_CTRL arm");
+                        Serial.print(arm); Serial.print(" thr=");
+                        Serial.println(t);
+                    } else {
+                        Serial.println("Usage: fan <1|2> <throttle 0-2000>");
+                    }
+                } else {
+                    Serial.println("Usage: fan <1|2> <throttle 0-2000>");
+                }
+            }
+            // --- j1 <a1> <a2> <a3> --- (theta4 自动计算)
+            else if (strcmp(token, "j1") == 0) {
+                float a[4];
+                bool ok = true;
+                for (int i = 0; i < 3; i++) {
+                    char* arg = strtok(NULL, " ");
+                    if (!arg) { ok = false; break; }
+                    a[i] = atof(arg);
+                }
+                if (ok) {
+                    a[3] = -(a[1] + a[2]);  // 运动学约束: theta4 = -(theta2+theta3)
+                    arm_send_move_joint(1, a[0], a[1], a[2], a[3]);
+                    Serial.print("[ARM] Sent MOVE_JOINT arm1: ");
+                    Serial.print(a[0]); Serial.print(" ");
+                    Serial.print(a[1]); Serial.print(" ");
+                    Serial.print(a[2]); Serial.print(" [auto a4=");
+                    Serial.print(a[3]); Serial.println("]");
+                } else {
+                    Serial.println("Usage: j1 <a1> <a2> <a3>  (a4 auto = -(a2+a3))");
+                }
+            }
+            // --- j2 <a1> <a2> <a3> --- (theta4 自动计算)
+            else if (strcmp(token, "j2") == 0) {
+                float a[4];
+                bool ok = true;
+                for (int i = 0; i < 3; i++) {
+                    char* arg = strtok(NULL, " ");
+                    if (!arg) { ok = false; break; }
+                    a[i] = atof(arg);
+                }
+                if (ok) {
+                    a[3] = -(a[1] + a[2]);  // 运动学约束: theta4 = -(theta2+theta3)
+                    arm_send_move_joint(2, a[0], a[1], a[2], a[3]);
+                    Serial.print("[ARM] Sent MOVE_JOINT arm2: ");
+                    Serial.print(a[0]); Serial.print(" ");
+                    Serial.print(a[1]); Serial.print(" ");
+                    Serial.print(a[2]); Serial.print(" [auto a4=");
+                    Serial.print(a[3]); Serial.println("]");
+                } else {
+                    Serial.println("Usage: j2 <a1> <a2> <a3>  (a4 auto = -(a2+a3))");
+                }
+            }
+            // --- p1 <x> <y> <z> ---
+            else if (strcmp(token, "p1") == 0) {
+                float v[3];
+                bool ok = true;
+                for (int i = 0; i < 3; i++) {
+                    char* arg = strtok(NULL, " ");
+                    if (!arg) { ok = false; break; }
+                    v[i] = atof(arg);
+                }
+                if (ok) {
+                    arm_send_move_pose(1, v[0], v[1], v[2]);
+                    Serial.print("[ARM] Sent MOVE_POSE arm1: ");
+                    Serial.print(v[0]); Serial.print(" ");
+                    Serial.print(v[1]); Serial.print(" ");
+                    Serial.println(v[2]);
+                } else {
+                    Serial.println("Usage: p1 <x> <y> <z>");
+                }
+            }
+            // --- p2 <x> <y> <z> ---
+            else if (strcmp(token, "p2") == 0) {
+                float v[3];
+                bool ok = true;
+                for (int i = 0; i < 3; i++) {
+                    char* arg = strtok(NULL, " ");
+                    if (!arg) { ok = false; break; }
+                    v[i] = atof(arg);
+                }
+                if (ok) {
+                    arm_send_move_pose(2, v[0], v[1], v[2]);
+                    Serial.print("[ARM] Sent MOVE_POSE arm2: ");
+                    Serial.print(v[0]); Serial.print(" ");
+                    Serial.print(v[1]); Serial.print(" ");
+                    Serial.println(v[2]);
+                } else {
+                    Serial.println("Usage: p2 <x> <y> <z>");
+                }
+            }
+            // --- status / s ---
+            else if (strcmp(token, "s") == 0 || strcmp(token, "status") == 0) {
+                Serial.println("--- Arm Status ---");
+                Serial.print("moving: ");      Serial.println(arm_state.moving ? "YES" : "NO");
+                Serial.print("auto_active: "); Serial.println(arm_state.auto_active ? "YES" : "NO");
+                Serial.print("cmd_pending: "); Serial.println(cmd_pending ? "YES" : "NO");
+                Serial.print("fan1_throttle: ");Serial.println(arm_state.fan_throttle[0]);
+                Serial.print("fan2_throttle: ");Serial.println(arm_state.fan_throttle[1]);
+                Serial.print("FSR0: ");        Serial.println(arm_state.fsr[0] ? "PRESS" : "RELEASE");
+                Serial.print("FSR1: ");        Serial.println(arm_state.fsr[1] ? "PRESS" : "RELEASE");
+                Serial.print("Laser: ");       Serial.print(arm_state.laser_distance);
+                                                Serial.println(" mm");
+                Serial.print("Arm1 angles: ");
+                for (int i = 0; i < 4; i++) { Serial.print(arm_state.angles_arm1[i]); Serial.print(" "); }
+                Serial.println();
+                Serial.print("Arm2 angles: ");
+                for (int i = 0; i < 4; i++) { Serial.print(arm_state.angles_arm2[i]); Serial.print(" "); }
+                Serial.println();
+                Serial.println("-------------------");
+            }
+            // --- help ---
+            else if (strcmp(token, "help") == 0 || strcmp(token, "h") == 0) {
+                Serial.println(F("=== Arm Commands ==="));
+                Serial.println(F("home           - 归零"));
+                Serial.println(F("auto           - 自动工作序列"));
+                Serial.println(F("stop           - 急停"));
+                Serial.println(F("fan <1|2> <0-2000> - 涵道风扇油门"));
+                Serial.println(F("j1 <a1..a3>    - Arm1 关节角度 (a4自动)"));
+                Serial.println(F("j2 <a1..a3>    - Arm2 关节角度 (a4自动)"));
+                Serial.println(F("p1 <x> <y> <z> - Arm1 末端坐标(m)"));
+                Serial.println(F("p2 <x> <y> <z> - Arm2 末端坐标(m)"));
+                Serial.println(F("s / status     - 查看 Arm 状态"));
+                Serial.println(F("h / help       - 显示此帮助"));
+            }
+            else {
+                Serial.print("Unknown: "); Serial.println(token);
+                Serial.println("Type 'h' for help.");
+            }
+        } else {
+            if (cmd_idx < sizeof(cmd_buf) - 1) {
+                cmd_buf[cmd_idx++] = c;
+            }
+        }
+    }
 }

@@ -193,6 +193,9 @@ void setup() {
 // ============================================================
 void loop() {
 
+    // ---- 串口命令 (非阻塞, 每次循环都检查) ----
+    arm_handle_serial();
+
     // ====================== 200Hz 任务 (每5ms执行1次) ======================
     if(flag_200Hz) 
     {
@@ -209,7 +212,7 @@ void loop() {
         rollOut = pidController.getRollCorrect(PIDController::RATE);
         pitchOut = pidController.getPitchCorrect(PIDController::RATE);
         yawOut = pidController.getYawCorrect(PIDController::RATE);
-        Serial.print(rollOut);Serial.print(",");Serial.print(pitchOut);Serial.print(",");Serial.println(yawOut);
+        // Serial.print(rollOut);Serial.print(",");Serial.print(pitchOut);Serial.print(",");Serial.println(yawOut);
 
         rollOut = constrain(rollOut, -300.0f, 300.0f);
         pitchOut = constrain(pitchOut, -300.0f, 300.0f);
@@ -947,14 +950,14 @@ void debugPrint() {
     // 当前debug输出：roll, pitch, yaw + 4路电机PWM
     // 可通过注释/反注释下方串口打印来切换调试信息
 
-	Serial.print(roll);Serial.print(",");
-	Serial.print(pitch);Serial.print(",");
-    Serial.print(yaw);Serial.print(",");
+	// Serial.print(roll);Serial.print(",");
+	// Serial.print(pitch);Serial.print(",");
+    // Serial.print(yaw);Serial.print(",");
 
-    Serial.print(ESC_PWM[0]);Serial.print(",");
-    Serial.print(ESC_PWM[1]);Serial.print(",");
-    Serial.print(ESC_PWM[2]);Serial.print(",");
-    Serial.print(ESC_PWM[3]);Serial.print(",");
+    // Serial.print(ESC_PWM[0]);Serial.print(",");
+    // Serial.print(ESC_PWM[1]);Serial.print(",");
+    // Serial.print(ESC_PWM[2]);Serial.print(",");
+    // Serial.print(ESC_PWM[3]);Serial.print(",");
 
-	Serial.println();
+	// Serial.println();
 }

@@ -46,7 +46,8 @@ bool arm_parse_byte(uint8_t b, ArmFrame* frame) {
             // 校验比对
             if (chk == b) {
                 frame->cmd = cmd;
-                frame->len = 0;
+                frame->len = len;
+                memcpy(frame->payload, buf, len);  // 复制负载数据
                 frame->checksum = b;
                 frame->valid = true;
             }
